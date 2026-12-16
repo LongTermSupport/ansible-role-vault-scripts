@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-readonly scriptDir="$(cd $(dirname "${BASH_SOURCE[0]}") && pwd -P)"
+# shellcheck source-path=SCRIPTDIR
+scriptDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly scriptDir
 cd "$scriptDir"
 # Set up bash
 source ./_top.inc.bash
@@ -36,7 +38,7 @@ The CLIENT files (client.crt / client.key) are NOT vaulted — they are handed t
 consumer for distribution, and are left on disk in the working directory with the
 ca.crt so you can immediately verify the chain end-to-end.
 
-Usage: ./$(basename $0) [varname_prefix] [serverCn] [outputToFile] (optional: specifiedEnv - defaults to $defaultEnv) (optional: clientName) (optional: caSubject) (optional: certValidityDays) (optional: caValidityDays) (optional: extraSans)
+Usage: ./$(basename "$0") [varname_prefix] [serverCn] [outputToFile] (optional: specifiedEnv - defaults to $defaultEnv) (optional: clientName) (optional: caSubject) (optional: certValidityDays) (optional: caValidityDays) (optional: extraSans)
 
 Please note:
 - The varname_prefix must start with 'vault_'
@@ -50,10 +52,10 @@ Please note:
 
 Examples:
 # Container registry mTLS bundle in the untrusted vault (env auto-detected from the path):
-./$(basename $0) vault_registry registry.priv.ballicom.com environment/untrusted/group_vars/all/vault_registry.yml
+./$(basename "$0") vault_registry registry.priv.ballicom.com environment/untrusted/group_vars/all/vault_registry.yml
 
 # Same, naming the client explicitly and adding a second SAN:
-./$(basename $0) vault_registry registry.priv.ballicom.com environment/untrusted/group_vars/all/vault_registry.yml untrusted ci-runner '' 825 3650 registry.internal
+./$(basename "$0") vault_registry registry.priv.ballicom.com environment/untrusted/group_vars/all/vault_registry.yml untrusted ci-runner '' 825 3650 registry.internal
     "
 }
 
@@ -235,24 +237,26 @@ echo "
 Encrypting the four SERVER vault variables
 ###################################################
 "
-# Encrypt each file into an Ansible vaulted string and write it to the output file.
-# The private keys never reach stdout in plaintext: openssl wrote them to files, and
-# ansible-vault emits only ciphertext.
-function vaultFileToVar(){
+# Encrypt each file into an Ansible vaulted string, then write all four in ONE step, so a
+# failed encrypt never leaves part of the bundle in the output file. The private keys never
+# reach stdout in plaintext: openssl wrote them to files, and ansible-vault emits only
+# ciphertext.
+function encryptFileForVar(){
   local _sourceFile="$1"
   local _varname="$2"
-  printf "\n# Encrypting %s as %s\n" "$_sourceFile" "$_varname"
-  local _encrypted
-  _encrypted="$(ansible-vault encrypt_string \
-    --vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
-    --stdin-name "$_varname" < "$workDir/$_sourceFile")"
-  writeEncrypted "$_encrypted" "$_varname" "$outputToFile"
+  encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" "$_varname" \
+    < "$workDir/$_sourceFile"
 }
 
-vaultFileToVar "$fileCaCert"     "$varCaCert"
-vaultFileToVar "$fileCaKey"      "$varCaKey"
-vaultFileToVar "$fileServerCert" "$varServerCert"
-vaultFileToVar "$fileServerKey"  "$varServerKey"
+encryptedCaCert="$(encryptFileForVar "$fileCaCert" "$varCaCert")"
+encryptedCaKey="$(encryptFileForVar "$fileCaKey" "$varCaKey")"
+encryptedServerCert="$(encryptFileForVar "$fileServerCert" "$varServerCert")"
+encryptedServerKey="$(encryptFileForVar "$fileServerKey" "$varServerKey")"
+writeEncryptedBlocks "$outputToFile" 0 \
+  "$varCaCert" "$encryptedCaCert" \
+  "$varCaKey" "$encryptedCaKey" \
+  "$varServerCert" "$encryptedServerCert" \
+  "$varServerKey" "$encryptedServerKey"
 
 echo "
 ###################################################

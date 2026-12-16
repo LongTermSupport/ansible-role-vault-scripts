@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-readonly scriptDir="$(cd $(dirname "${BASH_SOURCE[0]}") && pwd -P)"
+# shellcheck source-path=SCRIPTDIR
+scriptDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly scriptDir
 cd "$scriptDir"
 # Set up bash
 source ./_top.inc.bash
@@ -11,12 +13,13 @@ USAGE:
 This script will generate a random password and then an SSH key pair protected by that password, then optionally add it to the file you specify. 
 It can either leave the generated key files in place or delete them.
 
-Usage: ./$(basename $0) [--replace] [varname_prefix] [email] (optional: outputToFile) (optional: specifiedEnv - defaults to $defaultEnv) (optional: keepKeys)
+Usage: ./$(basename "$0") [--replace] [varname_prefix] [email] (optional: outputToFile) (optional: specifiedEnv - defaults to $defaultEnv) (optional: keepKeys)
 
---replace ROTATES an existing keypair: the current definitions of varname_prefix, its _pub and
-its _passphrase (each one's key line and whole indented !vault ciphertext block) are removed
-from outputToFile before the new ones are written, so the file ends up with exactly one
-definition of each. ALL THREE are replaced together — a keypair whose private half was rotated
+--replace ROTATES an existing keypair: once all three new values are encrypted, the current
+definitions of varname_prefix, its _pub and its _passphrase (each one's key line and whole
+indented !vault ciphertext block) are swapped for the new ones in a single atomic rewrite, so
+the file ends up with exactly one definition of each, and a failure at any step leaves it
+unchanged. ALL THREE are replaced together — a keypair whose private half was rotated
 while its _pub or _passphrase stayed behind is worse than either state, because the file then
 describes a key that does not exist and every consumer disagrees about which one is live.
 Without --replace an existing varname is a hard error, and that stays the default so
@@ -30,15 +33,15 @@ Please note:
 - keepKeys can be 'yes' or 'no' (default is 'no')
 
 Examples:
-./$(basename $0) vault_github user@example.com
-./$(basename $0) vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") vault_github user@example.com
+./$(basename "$0") vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml
 # Environment 'prod' is automatically detected from the path:
-./$(basename $0) vault_github user@example.com environment/prod/group_vars/containers/vault_github_deploy_keys.yml 
+./$(basename "$0") vault_github user@example.com environment/prod/group_vars/containers/vault_github_deploy_keys.yml 
 # Keep the keys after generation:
-./$(basename $0) vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml dev yes
+./$(basename "$0") vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml dev yes
 
 # Rotate an existing keypair in place (all three variables replaced together):
-./$(basename $0) --replace vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") --replace vault_github user@example.com environment/dev/group_vars/containers/vault_github_deploy_keys.yml
 
 This will generate a private and public key with variables:
 vault_github
@@ -81,11 +84,11 @@ source ./_vault.inc.bash
 assertValidEnv "$specifiedEnv"
 assertPrefixedWithVault "$varname_prefix"
 assertIsEmailAddress "$email"
-# ALL THREE variables this script writes, and all of them BEFORE anything is written. Validating
-# only the private half would let a rotation leave a stale `_pub` or `_passphrase` behind it: the
-# file would then hold two definitions of one name (last-wins, silently) or describe a public half
-# that no longer matches the private one — and every consumer would disagree about which key is
-# live. Removing all three up front is what makes the file end up with exactly one of each.
+# ALL THREE variables this script writes, and all of them BEFORE anything is generated.
+# Validating only the private half would let a rotation leave a stale `_pub` or `_passphrase`
+# behind it: the file would then hold two definitions of one name (last-wins, silently) or
+# describe a public half that no longer matches the private one, and every consumer would
+# disagree about which key is live.
 validateOutputToFile "$outputToFile" "$varname_prefix" "$allowReplace"
 validateOutputToFile "$outputToFile" "${varname_prefix}_pub" "$allowReplace"
 validateOutputToFile "$outputToFile" "${varname_prefix}_passphrase" "$allowReplace"
@@ -100,39 +103,34 @@ case "$keepKeys" in
 esac
 
 # SSH Key Password
-readonly password="$(./generatePassword.bash)"
-
-#Write out encrypted Password
-readonly varname="${varname_prefix}_passphrase"
-encrypted="$(echo -n "$password" | ansible-vault encrypt_string \
-  --vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
-  --stdin-name $varname)"
-writeEncrypted "$encrypted" "$varname" "$outputToFile"
+password="$(./generatePassword.bash)"
+readonly password
 
 # Generate keys
 workDir=/tmp/_keys
-rm -rf $workDir
-mkdir $workDir
-ssh-keygen -t ed25519 -C "$email" -N "$password" -f $workDir/${varname_prefix}
+rm -rf "$workDir"
+mkdir "$workDir"
+ssh-keygen -t ed25519 -C "$email" -N "$password" -f "$workDir/${varname_prefix}"
 
-# Write Variables
-encryptedPrivKey="$(cat "$workDir/${varname_prefix}" | ansible-vault encrypt_string \
---vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
---stdin-name "${varname_prefix}")"
+# Encrypt all three, then write them in ONE step: the vault file is untouched until every
+# value exists, so a failure part-way through never leaves a mismatched keypair behind.
+encryptedPassphrase="$(printf '%s' "$password" \
+  | encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" "${varname_prefix}_passphrase")"
+encryptedPrivKey="$(encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" \
+  "${varname_prefix}" < "$workDir/${varname_prefix}")"
+encryptedPubKey="$(encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" \
+  "${varname_prefix}_pub" < "$workDir/${varname_prefix}.pub")"
 
-writeEncrypted "$encryptedPrivKey" "${varname_prefix}" "$outputToFile"
-
-encryptedPubKey="$(cat "$workDir/${varname_prefix}.pub" | ansible-vault encrypt_string \
---vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
---stdin-name "${varname_prefix}_pub")"
-
-writeEncrypted "$encryptedPubKey" "${varname_prefix}_pub" "$outputToFile"
+writeEncryptedBlocks "$outputToFile" "$allowReplace" \
+  "${varname_prefix}_passphrase" "$encryptedPassphrase" \
+  "${varname_prefix}" "$encryptedPrivKey" \
+  "${varname_prefix}_pub" "$encryptedPubKey"
 
 # Clean up
 if [[ "yes" == "$keepKeys" ]]; then
   printf "\n  Keeping generated keys, they are in:\n%s\n\n" "$workDir"
-  ls -alh $workDir | grep "$varname_prefix"
+  ls -alh "$workDir/${varname_prefix}" "$workDir/${varname_prefix}.pub"
   printf "\n\n\n"
   exit 0
 fi
-rm -rf $workDir
+rm -rf "$workDir"

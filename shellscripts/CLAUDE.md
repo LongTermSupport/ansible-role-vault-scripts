@@ -25,13 +25,20 @@ The scripts use several functions to handle file paths consistently:
    - If the file exists, returns its absolute path
    - If the file doesn't exist, creates its parent directories and the file itself, then returns the absolute path
 
-4. `validateOutputToFile(outputToFile, varname)`:
+4. `validateOutputToFile(outputToFile, varname, [allowReplace])`:
 
    - Validates that `outputToFile` is an absolute path (must start with `/`)
-   - Checks if the variable is already defined in the output file
+   - Checks if the variable is already defined in the output file: an error by default, accepted with `allowReplace=1`
    - Ensures the output file's parent directory exists
+   - Never changes the output file itself
 
 In most scripts, `outputToFile` parameters are processed through one of these functions to ensure consistency. Output files are typically Ansible vault files in the environment directory structure.
+
+## Encrypting and Writing
+
+- `encryptStringForVault(vaultId, passwordFile, varname)` encrypts stdin into a `varname: !vault |` block. Every writer encrypts through it, because it passes `--encrypt-vault-id` as well as `--vault-id`: without it, ansible-vault refuses to encrypt whenever the environment also supplies an identity (an exported password file, an identity list, or a password file in `ansible.cfg`).
+- `writeEncryptedBlocks(outputToFile, allowReplace, varname, encrypted, ...)` writes one or more already-encrypted blocks in one atomic step: the new file is built in a temp file beside the target, checked (each name defined once, every other key kept), then moved over it. `writeEncrypted(encrypted, varname, outputToFile, [allowReplace])` is the single-variable form.
+- Writers encrypt every value FIRST and write last, so a failure at any point leaves the vault file unchanged. With `--replace` (or `createVaultedString.bash --overwrite`) the old definition is dropped only in the temp copy, never from the real file before its replacement exists.
 
 ## Coding Standards
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-readonly scriptDir="$(cd $(dirname "${BASH_SOURCE[0]}") && pwd -P)"
+# shellcheck source-path=SCRIPTDIR
+scriptDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly scriptDir
 cd "$scriptDir"
 # Set up bash
 source ./_top.inc.bash
@@ -9,7 +11,7 @@ if (( $# < 5 )); then
   echo "
   Usage
 
-  $(basename $0) [currentKeyFileID] [currentKeyFilePath] [newKeyFileID] [newKeyFilePath] [vaultFilePaths ...]
+  $(basename "$0") [currentKeyFileID] [currentKeyFilePath] [newKeyFileID] [newKeyFilePath] [vaultFilePaths ...]
 
   "
   exit 1
@@ -88,9 +90,8 @@ for vaultFilePath in "${@:5}"; do
     set -x
     param="${params[$i]%%[[:space:]]}"
     secret="${valuesDecrypted[i]}"
-    encrypted="$(echo -n "$secret" | ansible-vault encrypt_string \
-      --vault-id="$newKeyFileID@$newKeyFilePath" \
-      --stdin-name "$param")"
+    encrypted="$(printf '%s' "$secret" \
+      | encryptStringForVault "$newKeyFileID" "$newKeyFilePath" "$param")"
     set +x
     writeEncrypted "$encrypted" "$param" "$newVaultFilePath"
   done

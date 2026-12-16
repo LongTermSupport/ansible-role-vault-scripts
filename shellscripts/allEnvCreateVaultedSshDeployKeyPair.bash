@@ -1,5 +1,7 @@
 #!/bin/bash
-readonly scriptDir="$(cd $(dirname "${BASH_SOURCE[0]}") && pwd -P)"
+# shellcheck source-path=SCRIPTDIR
+scriptDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly scriptDir
 cd "$scriptDir"
 # Set up bash
 source ./_allEnv.top.inc.bash
@@ -27,7 +29,7 @@ This script will generate unique SSH key pairs with no password protection for e
 You must only use these keys for read-only deploy keys (e.g., read-only access to GitHub repo for deployment).
 You must never use an unprotected key for SSH access to servers.
 
-Usage: ./$(basename $0) [OPTIONS] [varname_prefix] [email] [outputToFile with _env_ as env placeholder]
+Usage: ./$(basename "$0") [OPTIONS] [varname_prefix] [email] [outputToFile with _env_ as env placeholder]
 
 OPTIONS:
   --force                Force overwrite existing keys (default: false)
@@ -46,10 +48,10 @@ Please note:
 - Use --no-skip-existing to get the original behavior (fail on existing keys)
 
 Examples:
-./$(basename $0) vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
-./$(basename $0) --force vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
-./$(basename $0) --envs dev,prod vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
-./$(basename $0) --skip-envs untrusted vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") --force vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") --envs dev,prod vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
+./$(basename "$0") --skip-envs untrusted vault_github_deploy user@example.com environment/_env_/group_vars/containers/vault_github_deploy_keys.yml
 
 This will create a unique key pair in specified environments, replacing '_env_' with 'dev', 'prod', etc.
 Each environment will have these variables:
@@ -169,7 +171,7 @@ for envName in $envsToProcess; do
   keyExists=false
   if [[ -f "$outputToFile" ]]; then
     echo "  Checking for existing keys in file..."
-    if grep -q "^$varnamePrefix:" "$outputToFile" 2>/dev/null; then
+    if [[ -n "$(awk -v key="${varnamePrefix}:" 'index($0, key) == 1' "$outputToFile")" ]]; then
       keyExists=true
       echo "  Found existing key: $varnamePrefix"
     else
@@ -179,12 +181,13 @@ for envName in $envsToProcess; do
     echo "  Vault file does not exist yet"
   fi
   
+  # --force is handed to the writer as --replace, which swaps the old keypair out only once the
+  # new one is encrypted, so a failure leaves the vault file unchanged.
+  writerArgs=()
   if [[ "$keyExists" == "true" ]]; then
     if [[ "$forceOverwrite" == "true" ]]; then
       echo "  Keys exist but --force specified, will overwrite"
-      # Remove existing keys from file
-      sed -i "/^$varnamePrefix:/d" "$outputToFile"
-      sed -i "/^${varnamePrefix}_pub:/d" "$outputToFile"
+      writerArgs+=("--replace")
     elif [[ "$skipExisting" == "true" ]]; then
       echo "  Keys already exist, skipping (use --force to overwrite)"
       skippedEnvs+=("$envName")
@@ -195,7 +198,8 @@ for envName in $envsToProcess; do
   fi
   
   # Call the individual script
-  if ./createVaultedSshDeployKeyPair.bash "$varnamePrefix" "$email" "$outputToFile" "$envName"; then
+  writerArgs+=("$varnamePrefix" "$email" "$outputToFile" "$envName")
+  if ./createVaultedSshDeployKeyPair.bash "${writerArgs[@]}"; then
     echo "  ✓ Successfully created keys for $envName"
     createdEnvs+=("$envName")
     createdCount=$((createdCount + 1))

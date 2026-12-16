@@ -102,7 +102,7 @@ function writeEncryptedBlocks(){
     exitFromFunction
   fi
   while (( $# > 0 )); do
-    echo "$1 written to $_outputToFile"
+    echo "$1 created and added to $_outputToFile"
     shift 2
   done
 }

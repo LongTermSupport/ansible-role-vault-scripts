@@ -156,6 +156,15 @@ for n in 1 2 3; do
         "$roleScripts/createVaultedSshKeyPair.bash" --replace vault_kp user@example.com "$k" dev
 done
 
+for n in 1 2; do
+    k="$vars/vault_deploykey_fail_${n}.yml"
+    seedVaultFile "$k"
+    "$roleScripts/createVaultedSshDeployKeyPair.bash" vault_dk user@example.com "$k" dev \
+        > "$logDir/deploykey-seed.log" 2>&1
+    runFailing "createVaultedSshDeployKeyPair --replace" "$n" "$k" "$noStdin" \
+        "$roleScripts/createVaultedSshDeployKeyPair.bash" --replace vault_dk user@example.com "$k" dev
+done
+
 echo "=== a normal rotation still replaces ==="
 f="$vars/vault_ok.yml"
 seedVaultFile "$f"
@@ -227,6 +236,29 @@ if [[ -n "$newPub" && "$newPub" != "$oldPub" ]]; then
 else
     fail "…and the public key changed"
 fi
+
+k="$vars/vault_deploykey_ok.yml"
+seedVaultFile "$k"
+"$roleScripts/createVaultedSshDeployKeyPair.bash" vault_dk user@example.com "$k" dev \
+    > "$logDir/deploykey-seed.log" 2>&1
+oldPub="$(decryptedValue "$k" vault_dk_pub)"
+if "$roleScripts/createVaultedSshDeployKeyPair.bash" --replace vault_dk user@example.com "$k" dev \
+    > "$logDir/ok.log" 2>&1; then
+    pass "createVaultedSshDeployKeyPair --replace exits 0"
+else
+    fail "createVaultedSshDeployKeyPair --replace exits non-zero; log follows"
+    cat "$logDir/ok.log"
+fi
+for v in vault_dk vault_dk_pub; do
+    check "…$v is defined exactly once" "1" "$(countMatching "^${v}:" "$k")"
+done
+newPub="$(decryptedValue "$k" vault_dk_pub)"
+if [[ -n "$newPub" && "$newPub" != "$oldPub" ]]; then
+    pass "…and the public key changed"
+else
+    fail "…and the public key changed"
+fi
+check "…the seeded values survive" "old-keep" "$(decryptedValue "$k" vault_keep)"
 
 if "$roleScripts/createVaultedStringFromStdin.bash" vault_target "$f" dev \
     < "$newStdin" > "$logDir/refuse.log" 2>&1; then

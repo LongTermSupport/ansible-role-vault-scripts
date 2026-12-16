@@ -35,28 +35,188 @@ function assertIsEmailAddress(){
   echo "$_email"
 }
 
+# encryptStringForVault <vaultId> <passwordFile> <varname>
+#
+# Encrypt the plaintext read on stdin and print it as a `varname: !vault |` block.
+#
+# --encrypt-vault-id must stay. When the environment of the caller also gives Ansible an
+# identity (an exported password file, an identity list, or a password file set in
+# ansible.cfg), ansible-vault sees two ids and refuses to choose one. That is the normal state
+# of a writer run from a playbook under a wrapper that exports the password file.
+function encryptStringForVault(){
+  local _vaultId="$1"
+  local _passwordFile="$2"
+  local _varname="$3"
+  ansible-vault encrypt_string \
+    --vault-id="${_vaultId}@${_passwordFile}" \
+    --encrypt-vault-id="$_vaultId" \
+    --stdin-name "$_varname"
+}
+
+# writeEncrypted <encrypted> <varname> <outputToFile> [allowReplace]
+#
+# One variable; see writeEncryptedBlocks.
 function writeEncrypted(){
-  local _encrypted="$1"
-  local _varname="$2"
-  local _outputToFile="$3"
-  if [[ "" == "$_outputToFile" ]]; then
-    echo "$_encrypted"
-    return 0;
+  writeEncryptedBlocks "$3" "${4:-0}" "$2" "$1"
+}
+
+# writeEncryptedBlocks <outputToFile> <allowReplace> <varname> <encrypted> [<varname> <encrypted> ...]
+#
+# Add already-encrypted blocks to a vault file, or print them when outputToFile is empty.
+#
+# Callers encrypt FIRST and call this last: it is the only step that touches the vault file,
+# and it changes it in one atomic rename. The new content is built in a temp file beside the
+# target, checked, and only then moved over it, so a failure at any point (including a failed
+# encrypt before this is reached) leaves the file byte-for-byte unchanged. With allowReplace=1
+# the existing definitions of the given names are dropped from the copy; the old value is
+# never removed from the real file before its replacement exists.
+function writeEncryptedBlocks(){
+  local _outputToFile="$1"
+  local _allowReplace="$2"
+  shift 2
+  if (( $# == 0 || $# % 2 != 0 )); then
+    error "writeEncryptedBlocks needs <varname> <encrypted> pairs, got $# arguments"
+    exitFromFunction
   fi
+  if [[ "" == "$_outputToFile" ]]; then
+    while (( $# > 0 )); do
+      printf '%s\n' "$2"
+      shift 2
+    done
+    return 0
+  fi
+
+  # The real path, so a symlinked vault file keeps its link and the temp file is created on
+  # the same filesystem as the target, where the rename is atomic.
+  local _target _tmp
+  _target="$(realpath "$_outputToFile")"
+  _tmp="$(mktemp "${_target}.XXXXXX")"
+  if ! buildVaultFileWithBlocks "$_target" "$_tmp" "$_allowReplace" "$@"; then
+    rm -f "$_tmp"
+    error "Failed to write $_outputToFile; it has been left unchanged"
+    exitFromFunction
+  fi
+  if ! mv -f "$_tmp" "$_target"; then
+    rm -f "$_tmp"
+    error "Failed to move the new content into $_outputToFile; it has been left unchanged"
+    exitFromFunction
+  fi
+  while (( $# > 0 )); do
+    echo "$1 written to $_outputToFile"
+    shift 2
+  done
+}
+
+# buildVaultFileWithBlocks <target> <tmp> <allowReplace> <varname> <encrypted> [...]
+#
+# Write into <tmp> the content <target> should have, and verify it. Every step returns
+# non-zero on failure rather than relying on errexit, because this runs as an `if` condition,
+# where errexit is off.
+function buildVaultFileWithBlocks(){
+  local _target="$1"
+  local _tmp="$2"
+  local _allowReplace="$3"
+  shift 3
+  local -a _names=()
+  local _i
+  for (( _i = 1; _i <= $#; _i += 2 )); do
+    _names+=("${!_i}")
+  done
+  local _namesList
+  _namesList="$(printf '%s\n' "${_names[@]}")" || return 1
 
   # `! -s`, not `! -f`: getProjectFilePathCreateIfNotExists has already touched a new file, so
   # it exists but is empty. The `---` document start is required by yamllint and ansible-lint.
-  if [[ ! -s "$_outputToFile" ]]; then
+  if [[ ! -s "$_target" ]]; then
     printf -- "---
 ##########################################################################
 # Vault File Created with %s at %s
 ##########################################################################
-" "$(basename "$0")" "$(date)" >"$_outputToFile"
+" "$(basename "$0")" "$(date)" > "$_tmp" || return 1
+  elif [[ "1" == "$_allowReplace" ]]; then
+    filterOutVaultedVars "$_namesList" < "$_target" > "$_tmp" || return 1
+  else
+    cat "$_target" > "$_tmp" || return 1
   fi
-  ensureFileEndsInNewline "$_outputToFile"
+  ensureFileEndsInNewline "$_tmp" || return 1
+  while (( $# > 0 )); do
+    printf '%s\n' "$2" >> "$_tmp" || return 1
+    shift 2
+  done
 
-  echo "$_encrypted" >> "$_outputToFile"
-  echo "$_varname created and added to $_outputToFile"
+  # Each name is defined exactly once: a second definition is silently last-wins in YAML.
+  local _name _count
+  for _name in "${_names[@]}"; do
+    _count="$(awk -v key="${_name}:" 'index($0, key) == 1 { n++ } END { print n + 0 }' "$_tmp")" \
+      || return 1
+    if [[ "1" != "$_count" ]]; then
+      error "$_name would be defined $_count times in $_target"
+      return 1
+    fi
+  done
+
+  # Every other top-level key the file had is still there, in the same order.
+  local _keysBefore="" _keysAfter
+  if [[ -e "$_target" ]]; then
+    _keysBefore="$(topLevelKeysExcept "$_namesList" < "$_target")" || return 1
+  fi
+  _keysAfter="$(topLevelKeysExcept "$_namesList" < "$_tmp")" || return 1
+  if [[ "$_keysBefore" != "$_keysAfter" ]]; then
+    error "Rewriting $_target would change keys other than: ${_names[*]}"
+    return 1
+  fi
+
+  # Keep the mode of an existing file; give a new one the mode a plain `>` would have, rather
+  # than the 0600 of mktemp.
+  if [[ -e "$_target" ]]; then
+    chmod --reference="$_target" "$_tmp" || return 1
+  else
+    chmod "$(printf '%04o' "$(( 0666 & ~0$(umask) ))")" "$_tmp" || return 1
+  fi
+}
+
+# filterOutVaultedVars <newline-separated names> - stdin to stdout, without those variables.
+#
+# A vaulted var is a YAML block scalar: the `varname:` line followed by indented continuation
+# lines. Removing one means dropping the key line and every following line that is indented
+# or blank, stopping at the next top-level line.
+function filterOutVaultedVars(){
+  awk -v names="$1" '
+    BEGIN {
+      n = split(names, list, "\n")
+      for (i = 1; i <= n; i++) { if (list[i] != "") { drop[list[i]] = 1 } }
+      skipping = 0
+    }
+    # A top-level key (non-indented, not a comment) starts or ends a skip.
+    /^[^[:space:]#]/ {
+      key = $0
+      sub(/:.*/, "", key)
+      skipping = (key in drop)
+      if (skipping) { next }
+    }
+    skipping {
+      # Indented or blank lines belong to the block being removed.
+      if ($0 ~ /^[[:space:]]/ || $0 ~ /^$/) { next }
+      skipping = 0
+    }
+    { print }
+  '
+}
+
+# topLevelKeysExcept <newline-separated names> - the top-level keys on stdin, one per line,
+# in file order, leaving out the given names.
+function topLevelKeysExcept(){
+  awk -v names="$1" '
+    BEGIN {
+      n = split(names, list, "\n")
+      for (i = 1; i <= n; i++) { if (list[i] != "") { skip[list[i]] = 1 } }
+    }
+    /^[^[:space:]#-][^:]*:/ {
+      key = $0
+      sub(/:.*/, "", key)
+      if (!(key in skip)) { print key }
+    }
+  '
 }
 
 # Append a trailing newline only if the file lacks one, so the next `>>` append starts on its
@@ -121,50 +281,13 @@ function ansibleVersionAtLeast () {
 }
 
 
-# Remove a vaulted variable and its whole `!vault |` ciphertext block from a vault file.
-#
-# A vaulted var is a YAML block scalar: the `varname:` line followed by indented
-# continuation lines. Removing it means dropping the key line and every following line that
-# is indented or blank, stopping at the next top-level key — which is what this does.
-#
-# Rewrites via a temp file and `mv` so the vault file is replaced ATOMICALLY. An in-place
-# edit that is interrupted half-way through would leave a truncated vault file, i.e. destroy
-# every other secret in it — a far worse outcome than the duplicate this exists to avoid.
-function removeVaultedVarFromFile(){
-  local _outputToFile="$1"
-  local _varname="$2"
-  local _tmp
-  _tmp="$(mktemp "${_outputToFile}.XXXXXX")"
-  awk -v var="$_varname" '
-    BEGIN { skipping = 0 }
-    # A new top-level key (non-indented, not a comment) always ends any skip.
-    /^[^[:space:]#]/ {
-      if (skipping && $0 !~ "^"var":") { skipping = 0 }
-    }
-    $0 ~ "^"var":" { skipping = 1; next }
-    skipping {
-      # Indented or blank lines belong to the block being removed.
-      if ($0 ~ /^[[:space:]]/ || $0 ~ /^$/) { next }
-      skipping = 0
-    }
-    { print }
-  ' "$_outputToFile" > "$_tmp"
-  chmod --reference="$_outputToFile" "$_tmp"
-  mv -f "$_tmp" "$_outputToFile"
-  echo "Removed existing '$_varname' block from $_outputToFile (replacing it)"
-}
-
 # validateOutputToFile <file> <varname> [allowReplace]
 #
-# By DEFAULT an existing varname is still a hard error — accidentally overwriting a live
-# secret must stay difficult, and every existing caller keeps that behaviour unchanged.
-# Passing allowReplace=1 is the opt-in that makes ROTATION possible: the old block is
-# removed here so the caller's append writes the only definition of the key. Without this,
-# rotating a vaulted credential required hand-editing the vault file, which is not something
-# anyone should be asked to do by hand.
-#
-# The library's own CLAUDE.md listed "implement a way to update existing keys without
-# recreating them" as a future improvement; this is that.
+# Checks only; it never changes the file. By DEFAULT an existing varname is a hard error, so
+# overwriting a live secret by accident stays difficult. allowReplace=1 is the opt-in that
+# makes ROTATION possible: the existing definition is then accepted here, and the caller
+# passes the same flag to writeEncrypted / writeEncryptedBlocks, which swaps in the new block
+# only once it has been encrypted.
 function validateOutputToFile(){
   local _outputToFile="$1"
   local _varname="$2"
@@ -178,7 +301,7 @@ function validateOutputToFile(){
     if [[ -f $_outputToFile ]]; then
       if [[ "" != "$(grep "^$_varname:" "$_outputToFile")" ]]; then
         if [[ "1" == "$_allowReplace" ]]; then
-          removeVaultedVarFromFile "$_outputToFile" "$_varname"
+          echo "$_varname exists in $_outputToFile and will be replaced once the new value is encrypted"
         else
           echo " Error, $_varname already defined in file $_outputToFile"
           echo " (pass --replace to the calling script to rotate it in place)"
@@ -188,7 +311,7 @@ function validateOutputToFile(){
     fi
     _outputToFileDirname="$(dirname "$_outputToFile")"
     echo "Ensuring $_outputToFileDirname directory exists"
-    mkdir -p "$_outputToFileDirname" || echo "already exists"
+    mkdir -p "$_outputToFileDirname"
   fi
 }
 

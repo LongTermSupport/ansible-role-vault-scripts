@@ -34,9 +34,10 @@ to stdout for you to paste wherever this project keeps public keys.
 
 Usage: ./$(basename "$0") [--replace] [varname] (optional: outputToFile) (optional: specifiedEnv - defaults to $defaultEnv)
 
---replace ROTATES an existing secret: the current definition of varname (its key line and
-its whole indented !vault ciphertext block) is removed from outputToFile before the new one
-is written, so the file ends up with exactly one definition. Without it, a varname that
+--replace ROTATES an existing secret: once the new value is encrypted, the current definition
+of varname (its key line and its whole indented !vault ciphertext block) is swapped for the
+new one in a single atomic rewrite, so the file ends up with exactly one definition, and a
+failed encrypt leaves it unchanged. Without it, a varname that
 already exists is a hard error — that stays the default so overwriting a live secret by
 accident remains difficult.
 
@@ -119,12 +120,11 @@ fi
 
 # Create vault string. The private key is fed to ansible-vault on stdin, exactly as the
 # stdin-sourced sibling script does, so it is never a command-line argument either.
-encrypted="$(printf '%s' "$privKey" | ansible-vault encrypt_string \
-  --vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
-  --stdin-name "$prefixed_varname")"
+encrypted="$(printf '%s' "$privKey" \
+  | encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" "$prefixed_varname")"
 unset privKey
 
-writeEncrypted "$encrypted" "$prefixed_varname" "$outputToFile"
+writeEncrypted "$encrypted" "$prefixed_varname" "$outputToFile" "$allowReplace"
 
 printf '\nPublic key (NOT secret — paste this wherever this project keeps public keys):\n\n  %s\n\n' "$pubKey"
 unset pubKey

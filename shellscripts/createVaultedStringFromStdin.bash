@@ -31,9 +31,10 @@ For a random password, use ./createVaultedPassword.bash.
 
 Usage: <secret-on-stdin> | ./$(basename "$0") [--replace] [varname] (optional: outputToFile) (optional: specifiedEnv - defaults to $defaultEnv)
 
---replace ROTATES an existing secret: the current definition of varname (its key line and
-its whole indented !vault ciphertext block) is removed from outputToFile before the new one
-is written, so the file ends up with exactly one definition. Without it, a varname that
+--replace ROTATES an existing secret: once the new value is encrypted, the current definition
+of varname (its key line and its whole indented !vault ciphertext block) is swapped for the
+new one in a single atomic rewrite, so the file ends up with exactly one definition, and a
+failed encrypt leaves it unchanged. Without it, a varname that
 already exists is a hard error — that stays the default so overwriting a live secret by
 accident remains difficult.
 
@@ -110,8 +111,7 @@ validateOutputToFile "$outputToFile" "$varname" "$allowReplace"
 
 # Create the vault string. The secret is fed to ansible-vault on stdin, exactly
 # as the sibling scripts do, so it is never an argument here either.
-encrypted="$(printf '%s' "$secret" | ansible-vault encrypt_string \
-  --vault-id="$finalSpecifiedEnv@$vaultSecretsPath" \
-  --stdin-name "$prefixed_varname")"
+encrypted="$(printf '%s' "$secret" \
+  | encryptStringForVault "$finalSpecifiedEnv" "$vaultSecretsPath" "$prefixed_varname")"
 
-writeEncrypted "$encrypted" "$prefixed_varname" "$outputToFile"
+writeEncrypted "$encrypted" "$prefixed_varname" "$outputToFile" "$allowReplace"
